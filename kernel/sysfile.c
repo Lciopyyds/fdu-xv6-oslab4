@@ -190,7 +190,7 @@ sys_unlink(void)
 {
   struct inode *ip, *dp;
   struct dirent de;
-  char name[DIRSIZ], path[MAXPATH];
+  char name[MAXPATH], path[MAXPATH];
   uint off;
 
   if(argstr(0, path, MAXPATH) < 0)
@@ -222,6 +222,16 @@ sys_unlink(void)
   memset(&de, 0, sizeof(de));
   if(writei(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
     panic("unlink: writei");
+  while(off >= sizeof(de)){
+    off -= sizeof(de);
+    if(readi(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
+      panic("unlink: readi");
+    if(de.inum != 0xFFFF)
+      break;
+    memset(&de, 0, sizeof(de));
+    if(writei(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
+      panic("unlink: writei");
+  }
   if(ip->type == T_DIR){
     dp->nlink--;
     iupdate(dp);
@@ -246,10 +256,12 @@ static struct inode*
 create(char *path, short type, short major, short minor)
 {
   struct inode *ip, *dp;
-  char name[DIRSIZ];
+  char name[MAXPATH];
 
-  if((dp = nameiparent(path, name)) == 0)
+  if((dp = nameiparent(path, name)) == 0){
+    printf("create: nameiparent failed for %s\n", path);
     return 0;
+  }
 
   ilock(dp);
 
@@ -259,10 +271,12 @@ create(char *path, short type, short major, short minor)
     if(type == T_FILE && (ip->type == T_FILE || ip->type == T_DEVICE))
       return ip;
     iunlockput(ip);
+    printf("create: dirlookup found %s\n", name);
     return 0;
   }
 
   if((ip = ialloc(dp->dev, type)) == 0){
+    printf("create: ialloc failed\n");
     iunlockput(dp);
     return 0;
   }
@@ -302,6 +316,30 @@ create(char *path, short type, short major, short minor)
 }
 
 uint64
+sys_symlink(void)
+{
+  char target[MAXPATH], path[MAXPATH];
+  struct inode *ip;
+
+  if(argstr(0, target, MAXPATH) < 0 || argstr(1, path, MAXPATH) < 0)
+    return -1;
+
+  begin_op();
+  if((ip = create(path, T_SYMLINK, 0, 0)) == 0){
+    end_op();
+    return -1;
+  }
+  if(writei(ip, 0, (uint64)target, 0, strlen(target) + 1) < 0) {
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+  iunlockput(ip);
+  end_op();
+  return 0;
+}
+
+uint64
 sys_open(void)
 {
   char path[MAXPATH];
@@ -328,6 +366,28 @@ sys_open(void)
       return -1;
     }
     ilock(ip);
+    if(ip->type == T_SYMLINK && !(omode & O_NOFOLLOW)){
+      int depth = 0;
+      while(ip->type == T_SYMLINK){
+        if(depth >= 10){
+          iunlockput(ip);
+          end_op();
+          return -1;
+        }
+        if(readi(ip, 0, (uint64)path, 0, MAXPATH) < 0){
+          iunlockput(ip);
+          end_op();
+          return -1;
+        }
+        iunlockput(ip);
+        if((ip = namei(path)) == 0){
+          end_op();
+          return -1;
+        }
+        ilock(ip);
+        depth++;
+      }
+    }
     if(ip->type == T_DIR && omode != O_RDONLY){
       iunlockput(ip);
       end_op();
@@ -501,5 +561,149 @@ sys_pipe(void)
     fileclose(wf);
     return -1;
   }
+  return 0;
+}
+
+#define MMAPBASE ((uint64)1<<30)
+
+uint64
+sys_mmap(void)
+{
+  struct proc *p = myproc();
+  uint64 uaddr, off;
+  int len, prot, flags, fd;
+  struct file *f;
+
+  argaddr(0, &uaddr);
+  argint(1, &len);
+  argint(2, &prot);
+  argint(3, &flags);
+  if(argfd(4, &fd, &f) < 0)
+    return (uint64)-1;
+  argaddr(5, &off);
+
+  if(len <= 0)
+    return (uint64)-1;
+  if(off != 0)
+    return (uint64)-1;
+  if(f->type != FD_INODE)
+    return (uint64)-1;
+  if((flags & MAP_SHARED) && (prot & PROT_WRITE) && !f->writable)
+    return (uint64)-1;
+
+  // find a free vma slot
+  int idx = -1;
+  for(int i=0;i<NVMA;i++){
+    if(p->vmas[i].used == 0){ idx = i; break; }
+  }
+  if(idx < 0)
+    return (uint64)-1;
+
+  uint64 va = p->mmap_base ? p->mmap_base : MMAPBASE;
+  uint64 mlen = PGROUNDUP((uint64)len);
+  va = PGROUNDUP(va);
+
+  // install VMA
+  p->vmas[idx].addr = va;
+  p->vmas[idx].len = mlen;
+  p->vmas[idx].foff = off;
+  p->vmas[idx].prot = prot;
+  p->vmas[idx].flags = flags;
+  p->vmas[idx].f = filedup(f);
+  p->vmas[idx].used = 1;
+
+  p->mmap_base = va + mlen;
+
+#ifdef LAB_PGTBL
+  printf("mmap: pid=%d idx=%d va=0x%p len=%d->%ld prot=0x%x flags=0x%x ip->size=%u\n",
+         p->pid, idx, (void*)va, len, mlen, prot, flags, p->vmas[idx].f->ip->size);
+#endif
+
+  return va;
+}
+
+uint64
+sys_munmap(void)
+{
+  struct proc *p = myproc();
+  uint64 uaddr;
+  int len;
+
+  argaddr(0, &uaddr);
+  argint(1, &len);
+
+  if(len <= 0)
+    return -1;
+  if(uaddr % PGSIZE != 0)
+    return -1;
+  if(len % PGSIZE != 0)
+    return -1;
+
+  // find VMA containing this range
+  struct vma *v = 0;
+  for(int i=0;i<NVMA;i++){
+    if(p->vmas[i].used){
+      uint64 start = p->vmas[i].addr;
+      uint64 end = start + p->vmas[i].len;
+      if(uaddr >= start && (uaddr + (uint64)len) <= end){
+        v = &p->vmas[i];
+        break;
+      }
+    }
+  }
+  if(v == 0)
+    return -1;
+
+  uint64 start = uaddr;
+  uint64 mlen = (uint64)len;
+  uint64 end = start + mlen;
+
+  // write back if MAP_SHARED and pages are present
+  if((v->flags & MAP_SHARED) && (v->prot & PROT_WRITE)){
+    struct inode *ip = v->f->ip;
+    begin_op();
+    ilock(ip);
+#ifdef LAB_PGTBL
+    printf("munmap: pid=%d start=0x%p len=%d vma.addr=0x%p vma.len=%lu ip->size=%d\n",
+           p->pid, (void*)start, len, (void*)v->addr, v->len, ip->size);
+#endif
+    for(uint64 a = start; a < end; a += PGSIZE){
+      uint64 pa = walkaddr(p->pagetable, a);
+      if(pa){
+        uint off = (uint)((a - v->addr) + v->foff);
+        int n = PGSIZE;
+        if(off + n > ip->size) n = ip->size - off;
+#ifdef LAB_PGTBL
+        printf("  writeback page a=0x%p off=%u n=%d pa=0x%p\n", (void*)a, off, n, (void*)pa);
+#endif
+        if(n > 0)
+          writei(ip, 0, pa, off, n);
+      }
+    }
+    iunlock(ip);
+    end_op();
+  }
+
+  // unmap pages in the range, free physical memory
+  uvmunmap(p->pagetable, start, mlen/PGSIZE, 1);
+  // flush TLB so the unmapped range is not accessible anymore
+  sfence_vma();
+
+  // shrink or remove VMA
+  if(start == v->addr && end == v->addr + v->len){
+    // entire region
+    fileclose(v->f);
+    v->used = 0;
+  } else if(start == v->addr){
+    v->addr += mlen;
+    v->len -= mlen;
+    v->foff += mlen;
+  } else if(end == v->addr + v->len){
+    v->len -= mlen;
+  } else {
+    // unmap must be from start or end only in this simple implementation
+    return -1;
+  }
+
   return 0;
 }
